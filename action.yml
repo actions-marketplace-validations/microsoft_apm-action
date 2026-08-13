@@ -7,13 +7,17 @@ branding:
 
 inputs:
   working-directory:
-    description: 'Working directory for execution'
+    description: 'Working directory for execution. In non-isolated mode, this directory must exist and contain your apm.yml. In isolated, pack, or bundle modes the action creates it automatically.'
     required: false
     default: '.'
   apm-version:
-    description: 'APM version to install (default: latest stable)'
+    description: |
+      APM CLI version to install (e.g. "0.14.0"). Defaults to a pinned, known-good release.
+      The default is intentionally NOT "latest": pinning the action to a specific APM version
+      prevents downstream workflows from being broken by an unrelated APM release. Pass
+      "latest" explicitly to opt in to floating, or pin to a different tag for reproducibility.
     required: false
-    default: 'latest'
+    default: '0.14.0'
   script:
     description: 'APM script to run after install (optional — by default only install runs)'
     required: false
@@ -30,13 +34,222 @@ inputs:
     description: 'Run apm compile after install to generate AGENTS.md'
     required: false
     default: 'false'
+  update:
+    description: |
+      Re-resolve dependencies instead of installing from the lockfile.
+      When 'true', the action runs `apm update --yes` in place of
+      `apm install`: it refreshes branch/tag refs to their latest matching
+      commit and rewrites apm.lock.yaml, then proceeds with the normal
+      post-install steps (audit-report, compile, script, pack). Use this in
+      a scheduled or workflow_dispatch job that opens a PR with the updated
+      assets. Requires an apm.yml in the working directory to refresh; the
+      action fails fast if none is present (the dependencies input is an
+      additive inline install, not a manifest refresh). Defaults to 'false'
+      (install pinned versions from the lockfile, the reproducible-by-default
+      behaviour). Mutually exclusive with isolated, setup-only, bundle,
+      bundles-file, and mode.
+    required: false
+    default: 'false'
+  pack:
+    description: 'Pack a bundle after install. Format is controlled by `bundle-format` (default: apm). Archived output is .zip by default (apm 0.20+); older CLIs emit .tar.gz. Both are accepted on restore.'
+    required: false
+    default: 'false'
+  bundle-format:
+    description: |
+      Format for `pack: true`. One of:
+        - apm     (default)  Classic APM bundle: apm.lock.yaml + .github/.claude trees.
+                             Round-trips through this action's restore mode.
+        - plugin             Claude Code marketplace layout: plugin.json + flat
+                             agents/, skills/, commands/, instructions/ dirs.
+                             NOTE: plugin-format restore is NOT supported by this
+                             action yet -- consume plugin bundles with your plugin
+                             tooling, or re-pack with bundle-format: apm.
+    required: false
+    default: ''
+  bundle:
+    description: 'Restore from a bundle (local path or glob pattern). Skips APM installation entirely.'
+    required: false
+    default: ''
+  bundles-file:
+    description: |
+      Path to a UTF-8 text file with one bundle path per line (paths must end
+      in '.zip' or '.tar.gz'). Lines starting with '#' are comments; blank
+      lines are ignored. Glob patterns are NOT expanded -- generate the list
+      yourself with 'find ... | sort' or equivalent.
+      Bundles are restored in caller-specified order (later bundles win on
+      file collisions; the action emits a warning before the loop runs so
+      the policy is explicit). Mutually exclusive with 'pack' and 'bundle'.
+    required: false
+    default: ''
+  target:
+    description: 'Target harness: copilot, claude, cursor, codex, opencode, gemini, windsurf, agent-skills, or a CSV of any of these. Used with pack: true to set the bundle target, and (isolated: true) to declare the install target in the generated apm.yml. APM v0.12.3+ requires an explicit target signal — set this whenever isolated mode is used outside a checkout that already contains a harness marker.'
+    required: false
+    default: ''
+  archive:
+    description: 'Produce a single-file archive instead of a directory (used with pack: true). The archive is .zip by default on apm 0.20+ (.tar.gz on older CLIs); both extensions are recognized.'
+    required: false
+    default: 'true'
+  marketplace:
+    description: |
+      Forwarded to `apm pack --marketplace=<value>` (used with pack: true).
+      Controls which marketplace formats are emitted alongside the bundle.
+      Accepts a comma-separated list of format names ('claude,codex'),
+      'all' (every configured format), or 'none' (skip marketplace files).
+      Defaults to whatever is configured in apm.yml's `outputs:` map.
+    required: false
+    default: ''
+  marketplace-path:
+    description: |
+      Forwarded to `apm pack --marketplace-path FORMAT=PATH` (used with
+      pack: true). Repeatable: one override per line. Each entry must be
+      in `FORMAT=PATH` shape (e.g. `claude=marketplace.json`). Overrides
+      the output path for the named format; useful for placing files at
+      vendor-expected locations within the same release artifact set.
+      Separator is newline only -- `,` is a legal filename character and
+      is not used as a separator.
+    required: false
+    default: ''
+  json-output:
+    description: |
+      Forwarded to `apm pack --json` (used with pack: true). When set, the
+      action passes --json to the CLI and captures the JSON report to this
+      path (relative to working-directory, or absolute). The JSON report
+      is the source of truth for what was produced -- consume it from
+      downstream steps via the `pack-json` output.
+    required: false
+    default: ''
+  offline:
+    description: |
+      Forwarded to `apm pack --offline` (used with pack: true). Skips
+      network resolution of marketplace dependency refs. Useful in
+      hermetic CI environments where the resolved versions are already
+      pinned in apm.lock.yaml.
+    required: false
+    default: 'false'
+  include-prerelease:
+    description: |
+      Forwarded to `apm pack --include-prerelease` (used with pack: true).
+      Considers pre-release version tags when resolving marketplace
+      dependency refs. Off by default to keep release builds reproducible.
+    required: false
+    default: 'false'
+  github-token:
+    description: 'GitHub token for API calls (avoids rate limits). Defaults to the automatic GITHUB_TOKEN.'
+    required: false
+    default: '${{ github.token }}'
+  audit-report:
+    description: 'Generate a SARIF audit report during install/unpack. Set to "true" for default path (apm-audit.sarif), or provide a custom file path.'
+    required: false
+    default: ''
+  setup-only:
+    description: 'Install the APM CLI onto PATH and exit. Skips apm install and all project-level operations. Use subsequent steps to run apm commands directly. Mutually exclusive with pack, bundle, bundles-file, isolated, compile, script, dependencies, audit-report, target, bundle-format, marketplace, marketplace-path, json-output, offline, include-prerelease.'
+    required: false
+    default: 'false'
+  mode:
+    description: |
+      High-level orchestration mode. When set, the action runs a fixed,
+      opinionated pipeline that supersedes the per-flag dispatch
+      (pack/bundle/setup-only/etc.).
+
+      Supported values:
+        release   Validate -> matrix-pack -> sha256 sidecars -> stage
+                  marketplace.json -> GH Step Summary -> gh release create.
+                  Companion inputs: release-tag, release-name, release-notes,
+                  release-draft, release-prerelease, release-skip-publish.
+
+      Vendor-neutral note: `mode` is a GitHub Actions CONVENIENCE WRAPPER
+      around the apm CLI primitives. The contract lives in the CLI
+      (`apm pack --check-versions --check-clean`, etc.); producers on
+      Jenkins, GitLab, ADO, or local laptops compose the same primitives
+      directly. See docs/producer/releasing-from-any-ci.md.
+
+      Mutually exclusive with: pack, bundle, bundles-file, setup-only.
+    required: false
+    default: ''
+  release-tag:
+    description: |
+      Used with mode: release. Tag for the GitHub Release (e.g. v1.2.3).
+      Defaults to GITHUB_REF_NAME when the workflow is triggered on a tag
+      push. Used to derive default release name, default prerelease flag
+      (via the `-` suffix convention), and the marketplace.json filename
+      suffix.
+    required: false
+    default: ''
+  release-name:
+    description: |
+      Used with mode: release. Display name for the GitHub Release.
+      Defaults to release-tag.
+    required: false
+    default: ''
+  release-notes:
+    description: |
+      Used with mode: release. Body for the GitHub Release. When empty,
+      the action auto-generates a table of (package, version, bundle,
+      sha256) with a verify hint.
+    required: false
+    default: ''
+  release-draft:
+    description: |
+      Used with mode: release. Create the GitHub Release as draft.
+      Default: false.
+    required: false
+    default: 'false'
+  release-prerelease:
+    description: |
+      Used with mode: release. One of: true, false, auto. `auto` (default)
+      marks the release as a prerelease when the tag contains `-` (semver
+      pre-release suffix, e.g. v1.2.3-rc.1).
+    required: false
+    default: 'auto'
+  release-skip-publish:
+    description: |
+      Used with mode: release. Run every step EXCEPT `gh release create`.
+      Useful for dry-runs, local verification, and PR-builds that should
+      validate the pipeline without publishing. Default: false.
+    required: false
+    default: 'false'
 
 outputs:
   success:
     description: 'Whether the action succeeded (true/false)'
   primitives-path:
     description: 'Path where agent primitives were deployed (.github)'
+  bundle-path:
+    description: 'Path to the packed bundle (only set in pack mode). Empty string when the project produced only marketplace artifacts (no `dependencies:` block in apm.yml) -- consume `pack-json` to discover what was emitted.'
+  bundle-format:
+    description: 'Format of the produced or restored bundle: "apm" or "plugin". Set in pack mode and single-bundle restore mode.'
+  pack-json:
+    description: 'Path to the captured `apm pack --json` report (set when the `json-output` input was provided). Contains the structured list of every artifact produced by the pack -- bundles, marketplace files, sidecars. Source of truth for downstream steps that need to enumerate outputs without globbing the build/ directory.'
+  audit-report-path:
+    description: 'Path to the generated SARIF audit report, if audit-report was enabled'
+  bundles-restored:
+    description: 'Number of bundles successfully restored (multi-bundle mode only).'
+  apm-version:
+    description: 'Resolved APM CLI version string (e.g. "0.11.0"). Always set.'
+  apm-path:
+    description: 'Full path to the apm executable used by the action. Resolved via tool-cache when the action installed APM, or via `which apm` when reusing a pre-existing apm on PATH.'
+  packages:
+    description: |
+      Set by mode: release. JSON array of packaged artifacts produced by
+      the release pipeline. Each element has:
+        {name, version, bundle, sha256, sha256_path}
+      Always emitted as '[]' (empty array) outside mode: release so
+      downstream steps can parse the output unconditionally.
+  marketplace-drift:
+    description: |
+      Set by mode: release. `true` when `apm pack --check-clean` detected
+      uncommitted changes in the marketplace tree (the action also fails
+      the run in this case); `false` otherwise. Exists for downstream
+      steps that want to branch on drift before the failure surfaces.
+  release-url:
+    description: |
+      Set by mode: release. URL of the GitHub Release created by this
+      run. Empty when release-skip-publish=true.
+  release-tag:
+    description: |
+      Set by mode: release. Resolved release tag (input or
+      GITHUB_REF_NAME).
 
 runs:
-  using: 'node20'
+  using: 'node24'
   main: 'dist/index.js'
